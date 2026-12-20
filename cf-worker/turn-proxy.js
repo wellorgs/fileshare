@@ -11,6 +11,12 @@
 // this file -> Settings -> Variables -> add secrets TURN_KEY_ID and
 // TURN_KEY_API_TOKEN (from dash.cloudflare.com/?to=/:account/calls ->
 // TURN Keys -> Create) -> Deploy.
+//
+// Relay = cross-network transfers = FileShare Pro. The page only fetches from
+// here when hasRelayAccess() is true, but that check runs in the browser and
+// can be flipped by anyone. Before charging for Pro, this worker has to check
+// a server-signed licence token on each request and refuse without one;
+// until then, anyone who finds this URL can still get relay credentials.
 const ALLOWED_ORIGIN = 'https://wellorgs.github.io';
 const CREDENTIAL_TTL_SECONDS = 86400; // 24h - safely longer than any single transfer
 
