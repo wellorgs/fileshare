@@ -1,0 +1,15 @@
+{
+  "name": "fileshare-browser-tests",
+  "private": true,
+  "description": "Real-browser tests for index.html and lanshare.py",
+  "scripts": {
+    "test": "node webapp_e2e.js && node lanshare_browser.js",
+    "postinstall": "playwright install chromium"
+  },
+  "devDependencies": {
+    "fflate": "0.8.2",
+    "peer": "1.0.2",
+    "peerjs": "1.5.4",
+    "playwright": "1.49.1"
+  }
+}
