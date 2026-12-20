@@ -444,7 +444,7 @@ body.dragging{outline:3px dashed var(--blue);outline-offset:-3px}
 </div>
 
 <script>
-const VERSION = 'v1.56';
+const VERSION = 'v1.60';
 document.getElementById('versionTag').textContent = 'version ' + VERSION.replace(/^v/, '');
 
 const themeToggle = document.getElementById('themeToggle');
@@ -523,11 +523,23 @@ const STATUS_DOT = { available: 'live', busy: 'busy', dnd: 'err' };
 let myAvatar = localStorage.getItem('shareAvatar') || null;
 let myStatus = localStorage.getItem('shareStatus') || 'available';
 
+// Device names, file names and avatars all come from the other device and go
+// into innerHTML below - every one of them has to pass through esc() first, or
+// a file named <img src=x onerror=...>.jpg runs script on the receiver's page.
+function esc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+// Only accept avatars that are what this app itself produces (a small inline
+// JPEG/PNG data URL); anything else from a peer is dropped.
+function safeAvatar(url) {
+  return typeof url === 'string' && url.length < 200000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(url) ? url : null;
+}
 function initials(name) { return ((name || '?').trim()[0] || '?').toUpperCase(); }
 function avatarHTML(entry) {
-  return entry.avatar
-    ? `<img class="avatar" src="${entry.avatar}">`
-    : `<div class="avatar">${initials(entry.name)}</div>`;
+  const src = safeAvatar(entry.avatar);
+  return src
+    ? `<img class="avatar" src="${src}">`
+    : `<div class="avatar">${esc(initials(entry.name))}</div>`;
 }
 
 function renderTopbarMe() {
@@ -659,8 +671,8 @@ function renderPeerList() {
     row.className = 'device-row' + (selected ? ' selected' : '') + (offline ? ' offline' : '');
     row.innerHTML =
       avatarHTML(entry) +
-      `<div class="device-meta"><div class="device-name">${name}</div>` +
-      `<div class="device-sub"><span class="os-badge">${os || '?'}</span>${subLabel}</div></div>` +
+      `<div class="device-meta"><div class="device-name">${esc(name)}</div>` +
+      `<div class="device-sub"><span class="os-badge">${esc(os || '?')}</span>${subLabel}</div></div>` +
       `<button class="identify-btn" title="Flash that device's screen">${ICON.flash}</button>` +
       `<span class="dot ${dotClass}"></span>` +
       (selected ? '<span class="chevron">&#8250;</span>' : '');
@@ -750,30 +762,75 @@ function renderTargetHeader() {
   document.getElementById('targetBusyPill').classList.toggle('hidden', !entry.busy);
 }
 
-// TURN credentials come from our own Cloudflare Worker (cf-worker/turn-proxy.js),
-// which holds the Cloudflare Realtime TURN key server-side and edge-caches
-// the response - the key never ships in this page. Falls back to the free
-// openrelay pool only if that worker is unreachable, so a room can still be
-// created either way.
+// ---- free (same network) vs Pro (across networks) ----
+//
+// Free: no STUN, no TURN. The browser only offers its own local addresses
+// (host candidates), so a connection can only form between devices that can
+// reach each other directly - in practice, the same Wi-Fi or LAN. Files go
+// straight from one device to the other and never touch a relay.
+//
+// Pro: STUN + the TURN relay from our Cloudflare Worker, which is what lets two
+// devices on different networks connect (directly through NAT when possible,
+// through the relay when not).
+//
+// hasRelayAccess() is only the client-side switch. A real paywall has to be
+// enforced where the money is spent - the TURN credential worker
+// (cf-worker/turn-proxy.js) must refuse to hand out credentials without a
+// valid, server-signed licence token - because anything in this page can be
+// flipped from devtools.
 const TURN_PROXY_URL = 'https://fileshare.assistyai.workers.dev/';
-const FALLBACK_ICE_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' }
-  ]
-};
+function hasRelayAccess() {
+  return !!(window.FILESHARE_ENTITLEMENTS && window.FILESHARE_ENTITLEMENTS.relay);
+}
+const LOCAL_ONLY_ICE_CONFIG = { iceServers: [] };
+
+// Cloudflare's current generate-ice-servers endpoint returns
+// {iceServers: [...]}; the worker unwraps that to the array. The older
+// endpoint returned one object instead of an array. Accept all three shapes
+// rather than handing RTCPeerConnection something it throws on.
+function normalizeIceServers(body) {
+  const list = body && !Array.isArray(body) && body.iceServers ? body.iceServers : body;
+  const arr = Array.isArray(list) ? list : (list && list.urls ? [list] : []);
+  return arr.filter(s => s && s.urls);
+}
 async function fetchIceConfig() {
+  if (!hasRelayAccess()) return LOCAL_ONLY_ICE_CONFIG;
   try {
     const res = await fetch(TURN_PROXY_URL);
-    if (!res.ok) throw new Error('bad status ' + res.status);
-    return { iceServers: await res.json() };
+    if (!res.ok) throw new Error('status ' + res.status);
+    const iceServers = normalizeIceServers(await res.json());
+    if (!iceServers.length) throw new Error('no servers in response');
+    return { iceServers };
   } catch (err) {
-    console.warn('TURN proxy unreachable, falling back to public relay:', err.message);
-    return FALLBACK_ICE_CONFIG;
+    // No silent fallback to a public relay: the old openrelay credentials are
+    // not something to depend on. Without the relay, devices on the same
+    // network still connect; ones on different networks get a clear message.
+    console.warn('Relay unavailable, same-network connections only:', err.message);
+    return LOCAL_ONLY_ICE_CONFIG;
   }
 }
 const iceConfigPromise = fetchIceConfig();
+
+// Lets a self-hosted PeerJS server be used instead of the public one
+// (and is how the automated tests run without internet).
+function peerOptions(config) {
+  return Object.assign({ config }, window.FILESHARE_SIGNALING || {});
+}
+
+const NOT_SAME_NETWORK_MESSAGE =
+  "Couldn't reach that device directly. Both devices need to be on the same Wi-Fi or network " +
+  "(guest networks that keep devices apart won't work). Sending between different networks is part of FileShare Pro.";
+
+// The connection to the signaling server (how new devices find this room)
+// drops whenever the network changes or a phone sleeps. Existing transfers
+// keep going, but nobody new can join until it's back - so reconnect instead
+// of leaving a dead room on screen.
+function keepSignalingAlive(p) {
+  p.on('disconnected', () => {
+    if (p !== peer || p.destroyed) return;
+    setTimeout(() => { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); }, 1000);
+  });
+}
 
 function randomCode() { return String(Math.floor(100000 + Math.random() * 900000)); }
 
@@ -810,8 +867,12 @@ async function createRoom() {
   const code = randomCode();
   setStatus('opening room ' + code + '...', 'pending');
   const config = await iceConfigPromise;
-  peer = new Peer(code, { config });
+  peer = new Peer(code, peerOptions(config));
+  keepSignalingAlive(peer);
+  let opened = false;
   peer.on('open', () => {
+    if (opened) return; // signaling reconnected after a network blip; the room is already up
+    opened = true;
     document.getElementById('roomCode').textContent = code;
     document.getElementById('codeBox').classList.remove('hidden');
     const url = location.origin + location.pathname + '?code=' + code;
@@ -824,6 +885,12 @@ async function createRoom() {
   peer.on('connection', c => addConn(c));
   peer.on('error', err => {
     if (err.type === 'unavailable-id') { createRoom(); return; }
+    // Losing the signaling server doesn't affect devices already connected;
+    // keepSignalingAlive() is retrying. Don't interrupt anyone with an alert.
+    if ((err.type === 'network' || err.type === 'server-error' || err.type === 'disconnected') && opened) {
+      console.warn('signaling server unreachable, retrying:', err.message);
+      return;
+    }
     setStatus('error: ' + err.type, 'err');
     alert('Connection setup failed: ' + err.type);
   });
@@ -835,8 +902,10 @@ async function joinRoom(codeOverride) {
   resetPeer();
   setStatus('connecting to room ' + code + '...', 'pending');
   const config = await iceConfigPromise;
-  peer = new Peer({ config });
+  peer = new Peer(peerOptions(config));
+  keepSignalingAlive(peer);
   let settled = false;
+  let joined = false;
   function giveUp(message) {
     if (settled) return;
     settled = true;
@@ -853,10 +922,17 @@ async function joinRoom(codeOverride) {
   // failure. A real dead room or a real ICE dead-end is caught far sooner
   // below via peer.on('error') and the iceConnectionState 'failed' check.
   const stuckTimer = setTimeout(() => {
-    giveUp('Could not connect to room ' + code + ' within 45s - check the code, or the network between devices may be blocking the connection.');
+    giveUp('Could not connect to room ' + code + ' within 45s. Check the code. ' + (hasRelayAccess() ? '' : NOT_SAME_NETWORK_MESSAGE));
   }, 45000);
   peer.on('open', () => {
-    const conn = peer.connect(code, { reliable: true, metadata: { name: myName(), os: MY_OS, avatar: myAvatar, status: myStatus } });
+    if (joined) return; // signaling reconnected after a blip; the data connection is separate
+    joined = true;
+    // serialization 'raw': PeerJS's default ('binary') runs its own decoder
+    // over every message on the channel - including our raw file chunks,
+    // which it can't decode, so it burns CPU on every 256KB chunk and throws
+    // "Invalid code point" errors. All traffic is ours, so tell PeerJS to
+    // leave messages alone. (The host side uses whatever the joiner picks.)
+    const conn = peer.connect(code, { reliable: true, serialization: 'raw', metadata: { name: myName(), os: MY_OS, avatar: myAvatar, status: myStatus } });
     conn.on('open', () => { settled = true; clearTimeout(stuckTimer); });
     // The real, reliable failure signal: ICE has exhausted every candidate
     // pair with no working path. Firing on this instead of only a flat
@@ -864,7 +940,7 @@ async function joinRoom(codeOverride) {
     // connection isn't cut off early.
     conn.peerConnection && conn.peerConnection.addEventListener('iceconnectionstatechange', () => {
       if (conn.peerConnection.iceConnectionState === 'failed') {
-        giveUp('Could not connect to room ' + code + ' - network path between devices failed.');
+        giveUp(hasRelayAccess() ? 'Could not connect to room ' + code + ' - the network between the devices blocked the connection.' : NOT_SAME_NETWORK_MESSAGE);
       }
     });
     addConn(conn);
@@ -874,6 +950,10 @@ async function joinRoom(codeOverride) {
   });
   peer.on('connection', c => addConn(c));
   peer.on('error', err => {
+    if ((err.type === 'network' || err.type === 'server-error' || err.type === 'disconnected') && onlineCount() > 0) {
+      console.warn('signaling server unreachable, retrying:', err.message);
+      return;
+    }
     settled = true;
     clearTimeout(stuckTimer);
     setStatus('error: ' + err.type, 'err');
@@ -881,29 +961,28 @@ async function joinRoom(codeOverride) {
   });
 }
 
-// ---- large-file streaming (opportunistic upgrade over the in-memory path
-// above) ----
+// ---- block mode: big files, streamed instead of held in memory ----
 //
-// Buffering a whole file in RAM (both prepareForSend's arrayBuffer() and
-// this app's receive-side chunks array) is fine up to ~1-2GB, then risks
-// crashing the tab - that ceiling doesn't move without buffering less.
-// Above LARGE_THRESHOLD, and only in a browser with the File System Access
-// API, the sender reads and hashes the file in small blocks instead of all
-// at once, and the receiver writes each verified block straight to disk
-// instead of holding it in an array. Below the threshold, or in a browser
-// without that API (Firefox/Safari), everything behaves exactly as before
-// - this is additive, not a replacement.
+// Files at or above STREAM_THRESHOLD are read, hashed and sent in BLOCK-sized
+// pieces (File.slice), so the sender never loads the whole file - reading a
+// 1.5GB video with file.arrayBuffer() is exactly what fails on phones. Each
+// block carries its own SHA-256 and is verified on arrival.
 //
-// ponytail: large-file resume restarts that one file from byte 0 instead
-// of the small-file path's exact-offset resume - correctly resuming a
-// partially-written disk file needs seeking a FileSystemWritableFileStream
-// to a resume point, which is real extra complexity for a case (a multi-GB
-// transfer dying AND reconnecting mid-file) uncommon enough to not be
-// worth it yet. Upgrade path if it ever is: track bytes written to the
-// writable and reopen it with `keepExistingData: true` at that offset.
-const LARGE_THRESHOLD = 2 * 1024 * 1024 * 1024; // 2GB
+// On the receiving side, at or above LARGE_THRESHOLD in a browser with the
+// File System Access API (Chrome/Edge desktop), each verified block goes
+// straight to disk after the user picks where to save. Everywhere else the
+// blocks are collected in memory and saved as one download at the end, which
+// is the same memory ceiling as before but at least verified block by block.
+//
+// shortcut: block mode doesn't resume mid-file after a dropped connection; it
+// restarts that one file. Small files (the in-memory path) do resume from the
+// exact byte. Upgrade path: track blocks written and reopen the writable with
+// keepExistingData at that offset.
+const STREAM_THRESHOLD = 64 * 1024 * 1024; // 64MB
+const LARGE_THRESHOLD = 2 * 1024 * 1024 * 1024; // 2GB - ask where to save, write straight to disk
 const BLOCK = 4 * 1024 * 1024; // 4MB - per-block hash + disk write granularity
 const supportsFileSystemAccess = !!window.showSaveFilePicker;
+const ACCEPT_TIMEOUT_MS = 10 * 60 * 1000; // a person has to click Accept and pick a folder
 
 function addIncomingLargeFilePrompt(name, size, fromName, onAccept) {
   const list = document.getElementById('activeList');
@@ -912,8 +991,8 @@ function addIncomingLargeFilePrompt(name, size, fromName, onAccept) {
   row.className = 'filerow';
   row.innerHTML =
     `<span class="file-icon">${ICON.file}</span>` +
-    `<div class="meta"><div class="name">${name}</div>` +
-    `<div class="from">${fmtSize(size)} incoming from ${fromName} - large file, choose where to save</div></div>` +
+    `<div class="meta"><div class="name">${esc(name)}</div>` +
+    `<div class="from">${fmtSize(size)} incoming from ${esc(fromName)} - large file, choose where to save</div></div>` +
     `<button class="btn btn-primary" style="padding:6px 10px;font-size:12px;flex:none">Accept</button>`;
   const btn = row.querySelector('button');
   btn.onclick = async () => {
@@ -929,40 +1008,76 @@ function addIncomingLargeFilePrompt(name, size, fromName, onAccept) {
   };
   list.prepend(row);
   updateTabBadges();
+  return row;
 }
 
-function handleLargeFileStart(conn, entry, msg) {
-  const dc = conn.dataChannel;
-  addIncomingLargeFilePrompt(msg.name, msg.size, entry.name, async () => {
-    const handle = await window.showSaveFilePicker({ suggestedName: msg.name.split('/').pop() });
-    const writable = await handle.createWritable();
-    const key = entry.name + '|' + msg.name;
-    const pending = { large: true, writable, blockOk: true, block: null, blockChunks: [], blockReceived: 0 };
-    pendingReceive.set(key, pending);
-    conn._incoming = {
-      name: msg.name,
-      large: true,
-      write: async (chunk) => {
-        pending.blockChunks.push(chunk);
-        pending.blockReceived += chunk.byteLength;
-        if (pending.block && pending.blockReceived >= pending.block.size) {
-          const blockBuf = await new Blob(pending.blockChunks).arrayBuffer();
-          if ((await sha256Hex(blockBuf)) !== pending.block.hash) pending.blockOk = false;
-          await pending.writable.write(blockBuf);
-          pending.blockChunks = [];
-          pending.blockReceived = 0;
-          pending.block = null;
-        }
-      },
-      finish: async () => {
-        await pending.writable.close();
-        pendingReceive.delete(key);
-        addReceivedRow(msg.name, msg.size, entry.name, null, pending.blockOk);
-        return pending.blockOk;
+// Receives a block-mode transfer into `sink` ({ write(buf), close(ok) -> blobUrl|null, abort() }).
+function startBlockIncoming(msg, fromName, sink) {
+  const state = { block: null, chunks: [], got: 0, ok: true, received: 0 };
+  return {
+    id: msg.id,
+    name: msg.name,
+    large: true,
+    blockStart(m) { state.block = { size: m.size, hash: m.sha256 }; },
+    write: async (chunk) => {
+      state.chunks.push(chunk);
+      state.got += chunk.byteLength;
+      state.received += chunk.byteLength;
+      if (state.block && state.got >= state.block.size) {
+        const blockBuf = await new Blob(state.chunks).arrayBuffer();
+        if ((await sha256Hex(blockBuf)) !== state.block.hash) state.ok = false;
+        await sink.write(blockBuf);
+        state.chunks = [];
+        state.got = 0;
+        state.block = null;
       }
-    };
-    dc.send(JSON.stringify({ type: 'file-ack', name: msg.name, offset: 0 }));
-  });
+    },
+    finish: async () => {
+      // Anything left over means a block never got its full byte count.
+      if (state.got > 0 || state.block) state.ok = false;
+      const url = await sink.close(state.ok);
+      addReceivedRow(msg.id, msg.name, state.received, fromName, url, state.ok);
+      return state.ok;
+    },
+    abort: () => { try { sink.abort(); } catch (err) { /* already closed */ } },
+  };
+}
+
+function diskSink(writable) {
+  return {
+    write: buf => writable.write(buf),
+    close: async () => { await writable.close(); return null; },
+    abort: () => writable.abort(),
+  };
+}
+
+function memorySink(name) {
+  const parts = [];
+  return {
+    write: buf => { parts.push(buf); },
+    close: async () => saveBlob(new Blob(parts), name),
+    abort: () => { parts.length = 0; },
+  };
+}
+
+function handleBlockFileStart(conn, entry, msg) {
+  const dc = conn.dataChannel;
+  const fromName = entry.name;
+  if (msg.save && supportsFileSystemAccess) {
+    const promptRow = addIncomingLargeFilePrompt(msg.name, msg.size, fromName, async () => {
+      const handle = await window.showSaveFilePicker({ suggestedName: msg.name.split('/').pop() });
+      const writable = await handle.createWritable();
+      if (dc.readyState !== 'open') { await writable.abort(); throw new Error(fromName + ' disconnected'); }
+      addPendingRow(msg.id, msg.name, fromName);
+      conn._incoming = startBlockIncoming(msg, fromName, diskSink(writable));
+      dc.send(JSON.stringify({ type: 'file-ack', id: msg.id, name: msg.name, offset: 0 }));
+    });
+    conn._prompts = (conn._prompts || []).concat(promptRow);
+    return;
+  }
+  addPendingRow(msg.id, msg.name, fromName);
+  conn._incoming = startBlockIncoming(msg, fromName, memorySink(msg.name));
+  dc.send(JSON.stringify({ type: 'file-ack', id: msg.id, name: msg.name, offset: 0 }));
 }
 
 // PeerJS's default "binary" serialization silently corrupts ArrayBuffers
@@ -975,7 +1090,7 @@ function onlineCount() { return [...conns.values()].filter(e => !e.offline).leng
 
 function addConn(conn) {
   const meta = conn.metadata || {};
-  const name = meta.name || 'a device';
+  const name = String(meta.name || 'a device').slice(0, 40);
   // A reconnect gets a brand-new random PeerJS id every time, so without
   // this it'd show up as a second "offline" ghost row for the same
   // physical device instead of the existing row coming back online.
@@ -987,11 +1102,11 @@ function addConn(conn) {
     entry = stale[1];
     entry.conn = conn;
     entry.offline = false;
-    entry.os = meta.os || entry.os;
-    entry.avatar = meta.avatar || entry.avatar;
+    entry.os = meta.os ? String(meta.os).slice(0, 4) : entry.os;
+    entry.avatar = safeAvatar(meta.avatar) || entry.avatar;
     entry.status = meta.status || entry.status;
   } else {
-    entry = { conn, name, os: meta.os || null, avatar: meta.avatar || null, status: meta.status || 'available' };
+    entry = { conn, name, os: meta.os ? String(meta.os).slice(0, 4) : null, avatar: safeAvatar(meta.avatar), status: meta.status || 'available' };
   }
   conns.set(conn.peer, entry);
   // Diagnostic only - logs exactly what the WebRTC layer is doing during
@@ -1023,74 +1138,100 @@ function addConn(conn) {
     // never starts until message N is fully processed.
     let msgQueue = Promise.resolve();
     dc.onmessage = (e) => {
-      msgQueue = msgQueue.then(async () => {
-        if (typeof e.data === 'string') {
-          const msg = JSON.parse(e.data);
-          if (msg.type === 'hello') {
-            entry.name = msg.name;
-            entry.os = msg.os;
-            entry.avatar = msg.avatar || null;
-            entry.status = msg.status || 'available';
-            renderPeerList();
-            resumePendingSendsTo(entry, conn);
-          } else if (msg.type === 'file-start') {
-            entry.busy = true;
-            renderPeerList();
-            // Above LARGE_THRESHOLD, and only where the File System Access
-            // API exists to stream straight to disk, skip the in-memory
-            // path entirely - this doesn't ack immediately, it waits for
-            // the user to click Accept (a real save-location picker needs
-            // a real user gesture) before telling the sender to start.
-            if (msg.large && supportsFileSystemAccess) {
-              handleLargeFileStart(conn, entry, msg);
-              return;
-            }
-            // pendingReceive is keyed by device NAME (not this conn's peerId,
-            // which changes every reconnect) so a partial receive survives a
-            // dropped connection - matching sha256 means "same logical file,
-            // keep appending" instead of starting over from byte 0.
-            const key = entry.name + '|' + msg.name;
-            let pending = pendingReceive.get(key);
-            if (!pending || pending.expectedHash !== msg.sha256) {
-              pending = { chunks: [], receivedBytes: 0, expectedHash: msg.sha256 };
-              pendingReceive.set(key, pending);
-            }
-            if (!pendingRows.has(key)) addPendingRow(msg.name, entry.name);
-            conn._incoming = startIncoming(msg.name, msg.size, entry.name, msg.sha256, pending);
-            dc.send(JSON.stringify({ type: 'file-ack', name: msg.name, offset: pending.receivedBytes }));
-          } else if (msg.type === 'block-start' && conn._incoming && conn._incoming.large) {
-            const pending = pendingReceive.get(entry.name + '|' + conn._incoming.name);
-            if (pending) pending.block = { size: msg.size, hash: msg.sha256 };
-          } else if (msg.type === 'file-end' && conn._incoming) {
-            const name = conn._incoming.name;
-            const verified = await conn._incoming.finish();
-            pendingReceive.delete(entry.name + '|' + name);
-            dc.send(JSON.stringify({ type: 'delivered', name, verified }));
-            conn._incoming = null;
-            entry.busy = false;
-            renderPeerList();
-          } else if (msg.type === 'delivered') {
-            markDelivered(conn.peer, msg.name, msg.verified);
-          } else if (msg.type === 'file-ack') {
-            const resolve = pendingAcks.get(conn.peer + '|' + msg.name);
-            if (resolve) resolve(msg.offset);
-          } else if (msg.type === 'identify') {
-            showIdentifyFlash();
-          }
-        } else if (conn._incoming) {
-          await conn._incoming.write(e.data);
-        }
+      msgQueue = msgQueue.then(() => handleMessage(conn, entry, e.data)).catch(err => {
+        console.error('error handling message from ' + entry.name, err);
       });
     };
   });
   conn.on('close', () => {
     entry.offline = true;
     entry.busy = false;
+    failAcksFor(conn.peer);
+    interruptIncoming(conn, entry);
     renderPeerList();
     const n = onlineCount();
     setStatus(n ? n + ' device' + (n > 1 ? 's' : '') + ' connected' : 'disconnected', n ? 'live' : 'err');
   });
   conn.on('error', err => console.error('connection error', err));
+}
+
+async function handleMessage(conn, entry, data) {
+  const dc = conn.dataChannel;
+  if (typeof data !== 'string') {
+    if (conn._incoming) await conn._incoming.write(data);
+    return;
+  }
+  const msg = JSON.parse(data);
+  if (msg.type === 'hello') {
+    entry.name = String(msg.name || 'a device').slice(0, 40);
+    entry.os = String(msg.os || '?').slice(0, 4);
+    entry.avatar = safeAvatar(msg.avatar);
+    entry.status = Object.prototype.hasOwnProperty.call(STATUS_LABELS, msg.status) ? msg.status : 'available';
+    renderPeerList();
+    resumePendingSendsTo(entry, conn);
+  } else if (msg.type === 'file-start') {
+    if (typeof msg.name !== 'string' || !msg.id) return;
+    entry.busy = true;
+    renderPeerList();
+    if (msg.large) { handleBlockFileStart(conn, entry, msg); return; }
+    // pendingReceive is keyed by device NAME (not this conn's peerId,
+    // which changes every reconnect) so a partial receive survives a
+    // dropped connection - matching sha256 means "same logical file,
+    // keep appending" instead of starting over from byte 0.
+    const key = entry.name + '|' + msg.name;
+    let pending = pendingReceive.get(key);
+    if (!pending || pending.expectedHash !== msg.sha256) {
+      pending = { chunks: [], receivedBytes: 0, expectedHash: msg.sha256 };
+      pendingReceive.set(key, pending);
+    }
+    addPendingRow(msg.id, msg.name, entry.name);
+    conn._incoming = startIncoming(msg.id, msg.name, msg.size, entry.name, msg.sha256, pending);
+    dc.send(JSON.stringify({ type: 'file-ack', id: msg.id, name: msg.name, offset: pending.receivedBytes }));
+  } else if (msg.type === 'block-start') {
+    if (conn._incoming && conn._incoming.large) conn._incoming.blockStart(msg);
+  } else if (msg.type === 'file-end') {
+    const incoming = conn._incoming;
+    if (!incoming) return;
+    conn._incoming = null;
+    const verified = await incoming.finish();
+    if (!incoming.large) pendingReceive.delete(entry.name + '|' + incoming.name);
+    dc.send(JSON.stringify({ type: 'delivered', id: incoming.id, name: incoming.name, verified }));
+    entry.busy = false;
+    renderPeerList();
+  } else if (msg.type === 'delivered') {
+    markDelivered(conn.peer, msg.id, msg.verified);
+  } else if (msg.type === 'file-ack') {
+    const waiter = pendingAcks.get(conn.peer + '|' + msg.id);
+    if (waiter) waiter.resolve(msg.offset);
+  } else if (msg.type === 'identify') {
+    showIdentifyFlash();
+  }
+}
+
+// The sender vanished mid-file: say so instead of leaving a spinner forever.
+// Small files keep their partial bytes in pendingReceive and continue from
+// there when the same device reconnects and resends.
+function interruptIncoming(conn, entry) {
+  for (const row of conn._prompts || []) row.remove();
+  conn._prompts = [];
+  const incoming = conn._incoming;
+  if (!incoming) { showActiveEmptyIfNeeded(); updateTabBadges(); return; }
+  conn._incoming = null;
+  if (incoming.abort) incoming.abort();
+  const row = pendingRows.get(incoming.id);
+  pendingRows.delete(incoming.id);
+  if (row) {
+    row.querySelector('.from').textContent = entry.name + ' disconnected' +
+      (incoming.large ? '' : ' - it continues where it stopped if they reconnect');
+    row.querySelector('.status-icon').className = 'status-icon fail';
+    row.querySelector('.status-icon').innerHTML = ICON.fail;
+    row.remove();
+    const list = document.getElementById('historyList');
+    if (list.querySelector('.empty')) list.innerHTML = '';
+    list.prepend(row);
+  }
+  showActiveEmptyIfNeeded();
+  updateTabBadges();
 }
 
 // ---- receiving ----
@@ -1120,23 +1261,28 @@ async function sha256Hex(buffer) {
 // handler in addConn, which matches on this plus a matching sha256.
 const pendingReceive = new Map();
 
-function startIncoming(name, size, fromName, expectedHash, pending) {
+// Saves a finished file: starts the download right away (if nothing ever got
+// clicked the file would exist in the tab but never reach disk) and returns
+// the blob URL so the History row can offer it again.
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name.split('/').pop() || 'download';
+  document.body.appendChild(a); a.click(); a.remove();
+  return url;
+}
+
+function startIncoming(id, name, size, fromName, expectedHash, pending) {
   const chunks = pending.chunks;
   return {
+    id,
     name,
     write: (chunk) => { chunks.push(chunk); pending.receivedBytes += chunk.byteLength; },
     finish: async () => {
       const blob = new Blob(chunks);
       const verified = expectedHash ? (await sha256Hex(await blob.arrayBuffer())) === expectedHash : null;
-      const url = URL.createObjectURL(blob);
-      // The History row's link only downloads when clicked - if nothing
-      // ever gets clicked, the file exists in the tab but never reaches
-      // disk. Trigger the save automatically the moment it's ready; the
-      // row stays as a link too, for re-downloading later.
-      const a = document.createElement('a');
-      a.href = url; a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      addReceivedRow(name, size, fromName, url, verified);
+      const url = saveBlob(blob, name);
+      addReceivedRow(id, name, size, fromName, url, verified);
       return verified;
     }
   };
@@ -1174,29 +1320,30 @@ function switchTab(which) {
 
 // ---- history: received + sent activity ----
 
-const pendingRows = new Map();
+const pendingRows = new Map(); // transfer id -> row
 
-function addPendingRow(name, fromName) {
+function addPendingRow(id, name, fromName) {
   const list = document.getElementById('activeList');
   if (list.querySelector('.empty')) list.innerHTML = '';
+  const old = pendingRows.get(id);
+  if (old) old.remove();
   const row = document.createElement('div');
   row.className = 'filerow';
   row.innerHTML =
     `<span class="file-icon">${ICON.file}</span>` +
-    `<div class="meta"><div class="name">${name}</div><div class="from">receiving from ${fromName}...</div></div>` +
+    `<div class="meta"><div class="name">${esc(name)}</div><div class="from">receiving from ${esc(fromName)}...</div></div>` +
     `<span class="status-icon spin">${ICON.spinner}</span>`;
   list.prepend(row);
-  pendingRows.set(fromName + '|' + name, row);
+  pendingRows.set(id, row);
   updateTabBadges();
 }
 
-function addReceivedRow(name, size, fromName, blobUrl, verified) {
+function addReceivedRow(id, name, size, fromName, blobUrl, verified) {
   const list = document.getElementById('historyList');
   if (list.querySelector('.empty')) list.innerHTML = '';
-  const pendingKey = fromName + '|' + name;
-  const existing = pendingRows.get(pendingKey);
-  pendingRows.delete(pendingKey);
-  if (existing) existing.remove(); // was in the active-transfers list, not this one
+  const existing = pendingRows.get(id);
+  pendingRows.delete(id);
+  if (existing) { existing.remove(); showActiveEmptyIfNeeded(); } // was in the active-transfers list, not this one
   const row = document.createElement('div');
   row.className = 'filerow';
   row.innerHTML = '';
@@ -1216,7 +1363,7 @@ function addReceivedRow(name, size, fromName, blobUrl, verified) {
   }
   const fromEl = document.createElement('div');
   fromEl.className = 'from';
-  fromEl.innerHTML = 'received from ' + fromName + verifyLabel(verified);
+  fromEl.innerHTML = 'received from ' + esc(fromName) + verifyLabel(verified);
   meta.appendChild(nameEl); meta.appendChild(fromEl);
   row.appendChild(meta);
   const right = document.createElement('div');
@@ -1244,22 +1391,22 @@ function showActiveEmptyIfNeeded() {
   if (!list.children.length) list.innerHTML = '<div class="empty">No active transfers. Select files and hit Send.</div>';
 }
 
-const sentRows = new Map(); // peerId|name -> { row, statusEl, iconEl, barEl, toName, file, peerId }
+const sentRows = new Map(); // peerId|transferId -> { row, statusEl, iconEl, barEl, toName, file, peerId }
 
 // A row starts as "waiting" (clock icon, empty bar) the moment Send is
 // clicked, before its turn in the sequential send loop - matches the
 // reference design, where every queued item is visible immediately instead
 // of appearing one at a time. `file` is kept on the entry so History's
 // re-send button can re-queue it without a file-picker round trip.
-function addSentRow(peerId, name, size, toName, file) {
+function addSentRow(peerId, id, name, size, toName, file) {
   const list = document.getElementById('activeList');
   if (list.querySelector('.empty')) list.innerHTML = '';
   const row = document.createElement('div');
   row.className = 'filerow';
   row.innerHTML =
     `<span class="file-icon">${ICON.file}</span>` +
-    `<div class="meta"><div class="name">${name}</div>` +
-    `<div class="from">&rarr; ${toName} &middot; ${fmtSize(size)}</div></div>` +
+    `<div class="meta"><div class="name">${esc(name)}</div>` +
+    `<div class="from">&rarr; ${esc(toName)} &middot; ${fmtSize(size)}</div></div>` +
     `<span class="status-icon wait">${ICON.clock}</span>` +
     `<button class="resend-btn hidden" title="Re-send">&#8635;</button>` +
     `<div class="progress"><div class="progress-bar" style="width:0%"></div></div>`;
@@ -1272,7 +1419,7 @@ function addSentRow(peerId, name, size, toName, file) {
     resendBtn: row.querySelector('.resend-btn'),
   };
   entry.resendBtn.onclick = () => resendFile(entry);
-  sentRows.set(peerId + '|' + name, entry);
+  sentRows.set(peerId + '|' + id, entry);
   updateTabBadges();
   return entry;
 }
@@ -1288,16 +1435,16 @@ function resendFile(entry) {
   switchTab('queue');
 }
 
-function markSending(peerId, name) {
-  const entry = sentRows.get(peerId + '|' + name);
+function markSending(peerId, id) {
+  const entry = sentRows.get(peerId + '|' + id);
   if (!entry) return;
   entry.iconEl.className = 'status-icon spin';
   entry.iconEl.innerHTML = ICON.spinner;
   entry.statusEl.textContent = 'sending to ' + entry.toName + '...';
 }
 
-function markProgress(peerId, name, fraction, speedBps, etaSec) {
-  const entry = sentRows.get(peerId + '|' + name);
+function markProgress(peerId, id, fraction, speedBps, etaSec) {
+  const entry = sentRows.get(peerId + '|' + id);
   if (!entry) return;
   entry.barEl.style.width = Math.round(fraction * 100) + '%';
   if (speedBps > 0) {
@@ -1306,8 +1453,8 @@ function markProgress(peerId, name, fraction, speedBps, etaSec) {
   }
 }
 
-function markSent(peerId, name) {
-  const entry = sentRows.get(peerId + '|' + name);
+function markSent(peerId, id) {
+  const entry = sentRows.get(peerId + '|' + id);
   if (!entry) return;
   entry.barEl.style.width = '100%';
   entry.iconEl.className = 'status-icon wait';
@@ -1329,21 +1476,23 @@ function moveToHistory(entry) {
   updateTabBadges();
 }
 
-function markDelivered(peerId, name, verified) {
-  const entry = sentRows.get(peerId + '|' + name);
+function markDelivered(peerId, id, verified) {
+  const entry = sentRows.get(peerId + '|' + id);
   if (!entry) return;
   entry.iconEl.className = 'status-icon ok';
   entry.iconEl.innerHTML = ICON.check;
-  entry.statusEl.innerHTML = 'delivered to ' + entry.toName + verifyLabel(verified);
+  entry.statusEl.innerHTML = 'delivered to ' + esc(entry.toName) + verifyLabel(verified);
+  sentRows.delete(peerId + '|' + id);
   moveToHistory(entry);
 }
 
-function markFailed(peerId, name, reason) {
-  const entry = sentRows.get(peerId + '|' + name);
+function markFailed(peerId, id, reason) {
+  const entry = sentRows.get(peerId + '|' + id);
   if (!entry) return;
   entry.iconEl.className = 'status-icon fail';
   entry.iconEl.innerHTML = ICON.fail;
   entry.statusEl.textContent = 'failed to send to ' + entry.toName + (reason ? ': ' + reason : '');
+  sentRows.delete(peerId + '|' + id);
   moveToHistory(entry);
 }
 
@@ -1360,7 +1509,7 @@ function updateTabBadges() {
 
 // ---- queue: files staged before sending ----
 
-let queue = []; // array of File (folders already zipped into one File each)
+let queue = []; // File objects, plus folder-zip job objects from planFolderZips
 
 // A real project folder can easily contain tens of thousands of files -
 // one DOM row per file at that scale freezes the tab for a long time
@@ -1390,8 +1539,8 @@ function renderQueue() {
       row.className = 'filerow';
       row.innerHTML =
         `<span class="file-icon">${ICON.file}</span>` +
-        `<div class="meta"><div class="name">${file.webkitRelativePath || file.name}</div>` +
-        `<div class="from">${fmtSize(file.size)} &middot; ${file.type || 'application/octet-stream'}</div></div>`;
+        `<div class="meta"><div class="name">${esc(file.webkitRelativePath || file.name)}</div>` +
+        `<div class="from">${fmtSize(file.size)} &middot; ${esc(file.type || 'application/octet-stream')}</div></div>`;
       const remove = document.createElement('button');
       remove.textContent = 'Remove';
       remove.onclick = () => { queue.splice(i, 1); renderQueue(); };
@@ -1561,26 +1710,24 @@ async function driveZipIntoPipe(files, pipe, skipped) {
 }
 
 // Same file-start/block-start/file-end handshake as sendPreparedFileLarge,
-// same receiver code path (handleLargeFileStart) unchanged - the only
-// difference is the source is a live zip stream instead of file.slice().
-// No pendingResume entry on failure: a dropped connection mid-zip-stream
-// means restarting the whole zip from scratch, not resuming a byte
-// offset - a real limitation, but the tens-of-thousands-of-files
-// alternative this replaces had no resumability either in practice (one
-// failed file among thousands still needed a manual resend).
-async function sendZippedFolder(conn, files, zipName, toName) {
+// same receiver code path (handleBlockFileStart) - the only difference is
+// the source is a live zip stream instead of file.slice(). No resume on
+// failure: a dropped connection mid-zip means restarting that zip.
+async function sendZippedFolder(conn, job, id, toName) {
   const dc = conn.dataChannel;
-  markSending(conn.peer, zipName);
-  const approxSize = files.reduce((n, f) => n + f.size, 0); // display only - real completion is signaled by file-end, not a byte count match
+  const { files, name: zipName } = job;
+  markSending(conn.peer, id);
+  const approxSize = files.reduce((n, f) => n + f.size, 0); // display only - completion is signaled by file-end
   try {
-    dc.send(JSON.stringify({ type: 'file-start', name: zipName, size: approxSize, large: true }));
-    await waitForAck(conn.peer, zipName, 120000);
+    dc.send(JSON.stringify({ type: 'file-start', id, name: zipName, size: approxSize, large: true, save: approxSize >= LARGE_THRESHOLD }));
+    await waitForAck(conn.peer, id, ACCEPT_TIMEOUT_MS);
   } catch (err) {
-    throw new Error(toName + " didn't accept the folder in time");
+    throw new Error(toName + " didn't accept the folder (" + err.message + ')');
   }
   const pipe = new BackpressuredPipe(4 * BLOCK);
   const skipped = [];
   driveZipIntoPipe(files, pipe, skipped).catch(err => pipe.end(err));
+  const chunkSize = chunkSizeFor(conn);
   const startTime = performance.now();
   let sent = 0;
   const pace = makePacer(50);
@@ -1591,24 +1738,24 @@ async function sendZippedFolder(conn, files, zipName, toName) {
       const blockHash = await sha256Hex(block.buffer);
       if (dc.readyState !== 'open') throw new Error('connection dropped');
       dc.send(JSON.stringify({ type: 'block-start', size: block.byteLength, sha256: blockHash }));
-      for (let boff = 0; boff < block.byteLength; boff += CHUNK) {
-        if (dc.readyState !== 'open') throw new Error('connection dropped');
-        const slice = block.slice(boff, boff + CHUNK);
+      for (let boff = 0; boff < block.byteLength; boff += chunkSize) {
+        const slice = block.slice(boff, boff + chunkSize);
         await waitForBufferedAmountLow(dc, 8 * 1024 * 1024);
-        if (dc.readyState !== 'open') throw new Error('connection dropped');
         dc.send(slice.buffer);
         sent += slice.byteLength;
         const elapsed = (performance.now() - startTime) / 1000;
         const speed = elapsed > 0 ? sent / elapsed : 0;
-        markProgress(conn.peer, zipName, approxSize ? Math.min(sent / approxSize, 1) : 1, speed, 0);
+        markProgress(conn.peer, id, approxSize ? Math.min(sent / approxSize, 1) : 1, speed, 0);
         await pace();
       }
     }
   } catch (err) {
-    throw new Error('connection to ' + toName + ' dropped while zipping/sending (' + err.message + ') - would need to restart from scratch');
+    throw new Error(dc.readyState === 'open'
+      ? 'could not build the zip (' + err.message + ')'
+      : 'connection to ' + toName + ' dropped while sending the folder - send it again once reconnected');
   }
-  dc.send(JSON.stringify({ type: 'file-end' }));
-  markSent(conn.peer, zipName);
+  dc.send(JSON.stringify({ type: 'file-end', id }));
+  markSent(conn.peer, id);
   if (skipped.length) {
     const preview = skipped.slice(0, 20).join('\n');
     alert('Sent, but ' + skipped.length + ' file' + (skipped.length > 1 ? 's' : '') + ' inside the folder could not be read and ' +
@@ -1617,81 +1764,118 @@ async function sendZippedFolder(conn, files, zipName, toName) {
   }
 }
 
+// The zip library (fflate) writes classic zip only, no Zip64. Classic zip
+// can't describe more than 65,535 entries or anything past 4GB: fflate
+// writes the archive anyway, with a wrapped-around entry count and offsets,
+// and unzip tools then show only part of the folder or call it corrupt.
+// So a big folder goes as several zips that each stay under both limits,
+// and any single file too big for a zip goes on its own.
+const ZIP_MAX_ENTRIES = 60000;
+const ZIP_MAX_BYTES = 3.5 * 1024 * 1024 * 1024;
+
+function planFolderZips(files) {
+  const topName = (files[0].webkitRelativePath || files[0].name).split('/')[0] || 'folder';
+  const alone = files.filter(f => f.size >= ZIP_MAX_BYTES);
+  const zipped = files.filter(f => f.size < ZIP_MAX_BYTES);
+  const groups = [];
+  let current = [], bytes = 0;
+  for (const f of zipped) {
+    // ~100 bytes of zip headers per entry plus the path, counted twice (local + central directory)
+    const cost = f.size + 2 * (100 + (f.webkitRelativePath || f.name).length);
+    if (current.length && (current.length >= ZIP_MAX_ENTRIES || bytes + cost > ZIP_MAX_BYTES)) {
+      groups.push(current); current = []; bytes = 0;
+    }
+    current.push(f); bytes += cost;
+  }
+  if (current.length) groups.push(current);
+  const jobs = groups.map((group, i) => ({
+    isFolderZip: true, files: group, type: 'application/zip',
+    name: groups.length === 1 ? topName + '.zip' : `${topName} (part ${i + 1} of ${groups.length}).zip`,
+    size: group.reduce((n, f) => n + f.size, 0),
+  }));
+  return [...jobs, ...alone];
+}
+
 // Any file carrying a "/" in its relative path came from a real folder
 // (drag-and-drop's readEntry and the webkitdirectory picker both only set
 // that for folder-sourced files) - a plain multi-file selection never has
-// one, so this is a reliable "was a folder involved" check without
-// threading extra state through both entry points. Queues a lightweight
-// job object, not a materialized zip - the actual zipping happens
-// streamed, at send time, inside sendZippedFolder.
+// one. Queues lightweight job objects, not materialized zips - the zipping
+// happens streamed, at send time, inside sendZippedFolder.
 function addFilesMaybeZippingFolder(files) {
   if (!files.length) return;
   const isFolder = files.some(f => (f.webkitRelativePath || '').includes('/'));
   if (!isFolder) { addToQueue(files); return; }
-  const topName = (files[0].webkitRelativePath || files[0].name).split('/')[0] || 'folder';
-  const size = files.reduce((n, f) => n + f.size, 0);
-  addToQueue([{ isFolderZip: true, files, name: topName + '.zip', size, type: 'application/zip' }]);
+  addToQueue(planFolderZips(files));
 }
 
 // ---- sending ----
 
-// 256KB - up from an earlier 16KB. Each dc.send() call has real per-message
-// SCTP framing overhead; at 16KB a multi-GB transfer was tens of thousands
-// of tiny sends, which measured out to ~1MB/s on a real transfer despite a
-// much faster underlying connection. 256KB stays comfortably under every
-// browser's safe RTCDataChannel message-size limit while cutting message
-// count 16x.
-const CHUNK = 256 * 1024;
+// Every transfer gets its own id so two files with the same name (an iPhone
+// picks several photos and calls them all image.jpg) don't get mixed up.
+let transferSeq = 0;
+function newTransferId() {
+  return Date.now().toString(36) + '-' + (++transferSeq) + '-' + Math.random().toString(36).slice(2, 7);
+}
+
+// Bigger messages mean less per-message overhead (16KB measured ~1MB/s on a
+// fast link), but a message larger than what the other browser accepts makes
+// send() throw, which used to fail every file bigger than one chunk while
+// tiny files went through. Use what this connection actually negotiated.
+function chunkSizeFor(conn) {
+  const pc = conn.peerConnection;
+  const max = pc && pc.sctp && pc.sctp.maxMessageSize;
+  return Math.max(16 * 1024, Math.min(256 * 1024, max || 64 * 1024));
+}
 
 // Every send loop needs to pause when the outgoing buffer is full and
-// resume once it drains. Polling via setTimeout for that (the previous
-// approach here) is throttled hard by Chrome for a backgrounded tab -
-// commonly clamped to roughly once per second - which silently turned
-// every drain-wait into up to a ~1s stall regardless of how fast the
-// actual connection is. A multi-hundred-MB/GB transfer runs for minutes;
-// the tab almost certainly isn't focused the whole time. bufferedamountlow
-// is a real browser event tied to actual network completion, not a JS
-// timer, so it isn't subject to that throttling at all.
+// resume once it drains. bufferedamountlow is a real browser event tied to
+// network progress, not a JS timer, so a backgrounded tab (where Chrome
+// throttles timers to ~1/s) doesn't stall. If the channel closes while
+// waiting, no bufferedamountlow ever comes - so also give up on close,
+// otherwise the transfer sits at "sending..." forever.
 function waitForBufferedAmountLow(dc, threshold) {
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
+    if (dc.readyState !== 'open') { reject(new Error('connection dropped')); return; }
     if (dc.bufferedAmount <= threshold) { resolve(); return; }
     dc.bufferedAmountLowThreshold = threshold;
-    const onLow = () => { dc.removeEventListener('bufferedamountlow', onLow); resolve(); };
+    const cleanup = () => { dc.removeEventListener('bufferedamountlow', onLow); dc.removeEventListener('close', onClose); };
+    const onLow = () => { cleanup(); resolve(); };
+    const onClose = () => { cleanup(); reject(new Error('connection dropped')); };
     dc.addEventListener('bufferedamountlow', onLow);
+    dc.addEventListener('close', onClose);
   });
 }
 
-// A folder's files carry their relative path in .webkitRelativePath - that
-// path is used as the transferred "name" throughout, so the receiver
-// naturally shows "MyFolder/photo.jpg" and Chrome recreates the subfolder
-// under Downloads on save (a "/" in a download's suggested filename does
-// that automatically - no directory-picker or extra protocol needed).
 // ---- resumable sending ----
 //
 // pendingResume is keyed by "toName|path" (name, not peerId - a reconnect
-// gets a fresh random PeerJS id) and holds the full original bytes plus
-// their hash, so a retry after a dropped connection can renegotiate from
-// wherever the RECEIVER says it actually got to - see the file-ack
-// handshake below. This only survives within the current tab session (the
-// buffer lives in memory, same ceiling as everything else in this app); a
-// full page reload loses it like any in-flight state.
+// gets a fresh random PeerJS id) and holds what's needed to send the file
+// again, so a retry after a dropped connection can pick up from wherever
+// the RECEIVER says it got to (file-ack offset). Lives only in this tab.
 const pendingResume = new Map();
-const pendingAcks = new Map(); // "peerId|path" -> resolve(offset)
+const pendingAcks = new Map(); // "peerId|transferId" -> { resolve, reject }
 
-function waitForAck(peerId, path, timeoutMs) {
-  const key = peerId + '|' + path;
+function waitForAck(peerId, id, timeoutMs) {
+  const key = peerId + '|' + id;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { pendingAcks.delete(key); reject(new Error('no response')); }, timeoutMs);
-    pendingAcks.set(key, (offset) => { clearTimeout(timer); pendingAcks.delete(key); resolve(offset); });
+    pendingAcks.set(key, {
+      resolve: (offset) => { clearTimeout(timer); pendingAcks.delete(key); resolve(offset); },
+      reject: (err) => { clearTimeout(timer); pendingAcks.delete(key); reject(err); },
+    });
   });
+}
+function failAcksFor(peerId) {
+  for (const [key, waiter] of [...pendingAcks]) {
+    if (key.startsWith(peerId + '|')) waiter.reject(new Error('disconnected'));
+  }
 }
 
 async function prepareForSend(file) {
   const path = file.webkitRelativePath || file.name;
-  if (file.size >= LARGE_THRESHOLD) {
-    // No whole-file read/hash here - see sendPreparedFileLarge, which reads
-    // and hashes it in BLOCK-sized pieces instead so the sender's memory
-    // use stays flat regardless of file size.
+  if (file.size >= STREAM_THRESHOLD) {
+    // No whole-file read here - sendPreparedFileLarge reads and hashes it in
+    // BLOCK-sized pieces so memory use stays flat whatever the file size.
     return { path, file, large: true, size: file.size };
   }
   const buf = await file.arrayBuffer();
@@ -1700,62 +1884,59 @@ async function prepareForSend(file) {
 }
 
 // Every send starts with a file-start/file-ack round trip, even for a
-// brand-new file (receiver just answers offset 0 immediately) - one extra
-// RTT is nothing next to transferring the bytes, and it means resuming a
-// dropped transfer is the exact same code path as starting one, not a
-// special case bolted on top.
-async function sendPreparedFileSmall(conn, prepared, toName) {
+// brand-new file (receiver just answers offset 0) - so resuming a dropped
+// transfer is the same code path as starting one.
+async function sendPreparedFileSmall(conn, prepared, id, toName) {
   const dc = conn.dataChannel;
   const { path, buf, hash } = prepared;
-  markSending(conn.peer, path);
+  markSending(conn.peer, id);
   let startOffset;
   try {
-    dc.send(JSON.stringify({ type: 'file-start', name: path, size: buf.byteLength, sha256: hash }));
-    startOffset = await waitForAck(conn.peer, path, 15000);
+    dc.send(JSON.stringify({ type: 'file-start', id, name: path, size: buf.byteLength, sha256: hash }));
+    startOffset = await waitForAck(conn.peer, id, 15000);
   } catch (err) {
     pendingResume.set(toName + '|' + path, prepared);
     throw new Error(toName + ' is not responding - will retry automatically once reconnected');
   }
+  const chunkSize = chunkSizeFor(conn);
   const startTime = performance.now();
   let sent = startOffset;
   try {
-    for (let off = startOffset; off < buf.byteLength; off += CHUNK) {
-      if (dc.readyState !== 'open') throw new Error('connection dropped');
-      const slice = buf.slice(off, off + CHUNK);
+    for (let off = startOffset; off < buf.byteLength; off += chunkSize) {
+      const slice = buf.slice(off, off + chunkSize);
       await waitForBufferedAmountLow(dc, 8 * 1024 * 1024);
-      if (dc.readyState !== 'open') throw new Error('connection dropped');
       dc.send(slice);
       sent += slice.byteLength;
       const elapsed = (performance.now() - startTime) / 1000;
       const speed = elapsed > 0 ? (sent - startOffset) / elapsed : 0;
       const eta = speed > 0 ? (buf.byteLength - sent) / speed : 0;
-      markProgress(conn.peer, path, buf.byteLength ? sent / buf.byteLength : 1, speed, eta);
+      markProgress(conn.peer, id, buf.byteLength ? sent / buf.byteLength : 1, speed, eta);
     }
+    dc.send(JSON.stringify({ type: 'file-end', id }));
   } catch (err) {
     pendingResume.set(toName + '|' + path, prepared);
     throw new Error('connection to ' + toName + ' dropped - will resume automatically once reconnected');
   }
-  dc.send(JSON.stringify({ type: 'file-end' }));
-  markSent(conn.peer, path);
+  markSent(conn.peer, id);
   pendingResume.delete(toName + '|' + path);
 }
 
-// Reads and hashes the file in BLOCK-sized pieces via File.slice() instead
-// of prepareForSend's whole-file arrayBuffer() - peak sender memory is one
-// block (4MB), not the whole file, regardless of whether it's 2GB or
-// 20GB. `waitForAck` here can take a while: the receiver doesn't answer
-// until a human clicks Accept and picks a save location.
-async function sendPreparedFileLarge(conn, prepared, toName) {
+// Reads and hashes the file in BLOCK-sized pieces via File.slice() - peak
+// sender memory is one block (4MB) regardless of file size. `waitForAck`
+// can take a while: for very large files the receiver doesn't answer until
+// a person clicks Accept and picks a save location.
+async function sendPreparedFileLarge(conn, prepared, id, toName) {
   const dc = conn.dataChannel;
   const { path, file, size } = prepared;
-  markSending(conn.peer, path);
+  markSending(conn.peer, id);
   try {
-    dc.send(JSON.stringify({ type: 'file-start', name: path, size, large: true }));
-    await waitForAck(conn.peer, path, 120000);
+    dc.send(JSON.stringify({ type: 'file-start', id, name: path, size, large: true, save: size >= LARGE_THRESHOLD }));
+    await waitForAck(conn.peer, id, ACCEPT_TIMEOUT_MS);
   } catch (err) {
     pendingResume.set(toName + '|' + path, prepared);
-    throw new Error(toName + " didn't accept the file in time - will retry automatically once reconnected");
+    throw new Error(toName + " didn't accept the file (" + err.message + ') - will retry automatically once reconnected');
   }
+  const chunkSize = chunkSizeFor(conn);
   const startTime = performance.now();
   let sent = 0;
   try {
@@ -1764,30 +1945,31 @@ async function sendPreparedFileLarge(conn, prepared, toName) {
       const blockHash = await sha256Hex(blockBuf);
       if (dc.readyState !== 'open') throw new Error('connection dropped');
       dc.send(JSON.stringify({ type: 'block-start', size: blockBuf.byteLength, sha256: blockHash }));
-      for (let boff = 0; boff < blockBuf.byteLength; boff += CHUNK) {
-        if (dc.readyState !== 'open') throw new Error('connection dropped');
-        const slice = blockBuf.slice(boff, boff + CHUNK);
+      for (let boff = 0; boff < blockBuf.byteLength; boff += chunkSize) {
+        const slice = blockBuf.slice(boff, boff + chunkSize);
         await waitForBufferedAmountLow(dc, 8 * 1024 * 1024);
-        if (dc.readyState !== 'open') throw new Error('connection dropped');
         dc.send(slice);
         sent += slice.byteLength;
         const elapsed = (performance.now() - startTime) / 1000;
         const speed = elapsed > 0 ? sent / elapsed : 0;
         const eta = speed > 0 ? (size - sent) / speed : 0;
-        markProgress(conn.peer, path, size ? sent / size : 1, speed, eta);
+        markProgress(conn.peer, id, size ? sent / size : 1, speed, eta);
       }
     }
+    dc.send(JSON.stringify({ type: 'file-end', id }));
   } catch (err) {
+    if (err.name === 'NotReadableError' || err.name === 'NotFoundError') {
+      throw new Error("couldn't read the file (moved, deleted or locked)");
+    }
     pendingResume.set(toName + '|' + path, prepared);
     throw new Error('connection to ' + toName + ' dropped - will restart this file once reconnected');
   }
-  dc.send(JSON.stringify({ type: 'file-end' }));
-  markSent(conn.peer, path);
+  markSent(conn.peer, id);
   pendingResume.delete(toName + '|' + path);
 }
 
-function sendPreparedFile(conn, prepared, toName) {
-  return prepared.large ? sendPreparedFileLarge(conn, prepared, toName) : sendPreparedFileSmall(conn, prepared, toName);
+function sendPreparedFile(conn, prepared, id, toName) {
+  return prepared.large ? sendPreparedFileLarge(conn, prepared, id, toName) : sendPreparedFileSmall(conn, prepared, id, toName);
 }
 
 // Called whenever a device's hello arrives (fresh connect or reconnect) -
@@ -1797,25 +1979,27 @@ function resumePendingSendsTo(entry, conn) {
   for (const [key, prepared] of [...pendingResume]) {
     if (!key.startsWith(entry.name + '|')) continue;
     pendingResume.delete(key);
-    addSentRow(conn.peer, prepared.path, prepared.size, entry.name, null);
-    sendPreparedFile(conn, prepared, entry.name).catch(err => markFailed(conn.peer, prepared.path, err.message));
+    const id = newTransferId();
+    addSentRow(conn.peer, id, prepared.path, prepared.size, entry.name, null);
+    sendPreparedFile(conn, prepared, id, entry.name).catch(err => markFailed(conn.peer, id, err.message));
   }
 }
 
-async function sendQueueToTarget(target, toSend) {
+async function sendQueueToTarget(target, jobs) {
   target.busy = true;
   renderPeerList();
-  for (const file of toSend) {
-    const path = file.webkitRelativePath || file.name;
+  for (const { file, id } of jobs) {
     try {
       if (file.isFolderZip) {
-        await sendZippedFolder(target.conn, file.files, file.name, target.name);
+        await sendZippedFolder(target.conn, file, id, target.name);
       } else {
         const prepared = await prepareForSend(file);
-        await sendPreparedFile(target.conn, prepared, target.name);
+        await sendPreparedFile(target.conn, prepared, id, target.name);
       }
     } catch (err) {
-      markFailed(target.conn.peer, path, err.message);
+      const msg = err.name === 'NotReadableError' || err.name === 'NotFoundError'
+        ? "couldn't read the file (moved, deleted or locked)" : err.message;
+      markFailed(target.conn.peer, id, msg);
     }
   }
   target.busy = false;
@@ -1830,14 +2014,15 @@ document.getElementById('sendBtn').addEventListener('click', async () => {
   queue = [];
   renderQueue();
   switchTab('queue');
-  // Every queued file gets a row immediately (clock icon, matching the
-  // reference design) instead of appearing one at a time as its turn comes.
-  // Different targets are different dataChannels, so they run in parallel;
-  // within one target, files still go strictly one at a time.
-  for (const target of targets) {
-    for (const file of toSend) addSentRow(target.conn.peer, file.webkitRelativePath || file.name, file.size, target.name, file);
-  }
-  await Promise.all(targets.map(target => sendQueueToTarget(target, toSend)));
+  // Every queued file gets a row immediately instead of appearing one at a
+  // time as its turn comes. Different targets are different dataChannels,
+  // so they run in parallel; within one target, files go one at a time.
+  const perTarget = targets.map(target => {
+    const jobs = toSend.map(file => ({ file, id: newTransferId() }));
+    for (const { file, id } of jobs) addSentRow(target.conn.peer, id, file.webkitRelativePath || file.name, file.size, target.name, file);
+    return [target, jobs];
+  });
+  await Promise.all(perTarget.map(([target, jobs]) => sendQueueToTarget(target, jobs)));
 });
 
 // Plain drag-drop only gives top-level dropped items; a dropped folder's
